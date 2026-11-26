@@ -17,7 +17,9 @@ class C:
     DEST = "ifcbknfszch"           # القناة اللي بننسخ لها
 
     BATCH_MIN, BATCH_MAX = 17, 20          # حجم الدفعة عشوائي بين الرقمين
-    DELAY_MIN, DELAY_MAX = 50, 80          # ثواني انتظار عشوائي بين الدفعات
+    DELAY_MIN, DELAY_MAX = 8, 25           # ثواني انتظار عشوائي بين الدفعات
+    PER_UNIT = True                        # تحويل كل بوست (أو ألبوم) لوحده مثل التحويل اليدوي
+    UNIT_DELAY = (1.5, 4.0)                # ثواني عشوائية بين كل بوست والتالي داخل الدفعة
     LONG_PAUSE_EVERY = (25, 40)            # كل كم دفعة نعمل استراحة طويلة (عشوائي)
     LONG_PAUSE = (180, 420)                # مدة الاستراحة الطويلة بالثواني
     VERIFY_RETRIES = 2                     # كم مرة نعيد دفعة فشل التحقق منها
@@ -155,6 +157,34 @@ async def forward(client, src, dst, ids):
             raise
 
 
+def chunks(msgs):
+    """يقسّم الرسائل لوحدات: رسالة مفردة أو ألبوم كامل."""
+    out = []
+    for m in msgs:
+        if out and m.grouped_id is not None and out[-1][-1].grouped_id == m.grouped_id:
+            out[-1].append(m)
+        else:
+            out.append([m])
+    return out
+
+
+async def forward_all(client, src, dst, msgs):
+    """يحوّل الرسائل (وحدة وحدة لو PER_UNIT) ويرجع اللي اتحول فعلاً من المصدر."""
+    sent = []
+    for ch in (chunks(msgs) if C.PER_UNIT else [msgs]):
+        if await forward(client, src, dst, [m.id for m in ch]):
+            sent += ch
+        else:
+            log(f"تخطي {ch[0].id}-{ch[-1].id} (غير قابلة للتحويل)")
+            st_skipped.append([m.id for m in ch])
+        if C.PER_UNIT:
+            await asyncio.sleep(random.uniform(*C.UNIT_DELAY))
+    return sent
+
+
+st_skipped = []
+
+
 async def commit(client, st, last_src, last_dst, n):
     st.update(last_src_id=last_src, last_dst_id=last_dst, inflight=None, copied=st["copied"] + n)
     await save_state(client, st)
@@ -169,14 +199,16 @@ async def copy_batch(client, src, dst, st, ids):
     for attempt in range(1, C.VERIFY_RETRIES + 2):
         st["inflight"] = fids
         await save_state(client, st)  # نسجل النية قبل الإرسال لنتعافى لو انقطع التشغيل
-        if not await forward(client, src, dst, fids):
-            log(f"تخطي دفعة {fids[0]}-{fids[-1]} (غير قابلة للتحويل)")
-            st.setdefault("skipped", []).append(fids)
+        st_skipped.clear()
+        done = await forward_all(client, src, dst, fresh)
+        if st_skipped:
+            st.setdefault("skipped", []).extend(st_skipped)
+        if not done:
             return await commit(client, st, ids[-1], st["last_dst_id"], 0)
         sent = await read_dest(client, dst, st["last_dst_id"])
-        errs = verify(fresh, sent)
+        errs = verify(done, sent)
         if not errs:
-            return await commit(client, st, ids[-1], sent[-1].id, len(fresh))
+            return await commit(client, st, ids[-1], sent[-1].id, len(done))
         log(f"فشل التحقق (محاولة {attempt}):", *errs[:5], sep="\n  ")
         if sent:
             await client.delete_messages(dst, [m.id for m in sent])  # نمسح النسخة الخاطئة
