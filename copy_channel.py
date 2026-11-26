@@ -23,8 +23,6 @@ class C:
     VERIFY_RETRIES = 2                     # كم مرة نعيد دفعة فشل التحقق منها
     STRICT_MEDIA_ID = True                 # مقارنة id الصورة/الملف بين الأصل والنسخة
 
-    # ملف التقدم: لازم يكون على Railway Volume (Mount path = /data)
-    PROGRESS_PATH = "/data/progress.json"
 
 
 class Fatal(Exception):
@@ -35,27 +33,31 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-# ---------- حفظ التقدم (كتابة ذرية) ----------
-def load_state():
-    if os.path.exists(C.PROGRESS_PATH):
-        with open(C.PROGRESS_PATH, encoding="utf-8") as f:
-            return json.load(f)
+# ---------- حفظ التقدم في الرسائل المحفوظة (Saved Messages) بحسابك ----------
+# لا يحتاج Volume: التقدم محفوظ عند تليجرام نفسه ويبقى بعد أي إعادة تشغيل/نشر.
+TAG = f"COPYSTATE:{C.SOURCE}>{C.DEST}:"
+STATE_MSG = None
+
+
+async def load_state(client):
+    global STATE_MSG
+    async for m in client.iter_messages("me", search=TAG, limit=20):
+        if (m.raw_text or "").startswith(TAG):
+            STATE_MSG = m
+            return json.loads(m.raw_text[len(TAG):])
     return None
 
 
-def save_state(st):
-    tmp = C.PROGRESS_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f)
-        f.flush(); os.fsync(f.fileno())
-    os.replace(tmp, C.PROGRESS_PATH)
-
-
-def check_volume():
-    # على Railway بدون Volume الملف يضيع عند كل إعادة تشغيل = نسخ مكرر. نوقف بدل المخاطرة.
-    if os.environ.get("RAILWAY_ENVIRONMENT_NAME") and not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"):
-        raise Fatal("لا يوجد Volume على Railway. أنشئ Volume وحط Mount path = /data ثم أعد التشغيل.")
-    os.makedirs(os.path.dirname(C.PROGRESS_PATH) or ".", exist_ok=True)
+async def save_state(client, st):
+    global STATE_MSG
+    text = TAG + json.dumps(st)
+    if STATE_MSG is None:
+        STATE_MSG = await client.send_message("me", text)
+    else:
+        try:
+            STATE_MSG = await client.edit_message(STATE_MSG, text)
+        except errors.MessageNotModifiedError:
+            pass
 
 
 # ---------- قراءة المصدر: وحدات (رسالة أو ألبوم كامل) ثم دفعات ----------
@@ -153,28 +155,28 @@ async def forward(client, src, dst, ids):
             raise
 
 
-def commit(st, last_src, last_dst, n):
+async def commit(client, st, last_src, last_dst, n):
     st.update(last_src_id=last_src, last_dst_id=last_dst, inflight=None, copied=st["copied"] + n)
-    save_state(st)
+    await save_state(client, st)
 
 
 async def copy_batch(client, src, dst, st, ids):
     # نعيد جلب الرسائل مباشرة قبل التحويل (لو انحذف شيء في الأثناء)
     fresh = [m for m in await client.get_messages(src, ids=ids) if m and not m.action]
     if not fresh:
-        return commit(st, ids[-1], st["last_dst_id"], 0)
+        return await commit(client, st, ids[-1], st["last_dst_id"], 0)
     fids = [m.id for m in fresh]
     for attempt in range(1, C.VERIFY_RETRIES + 2):
         st["inflight"] = fids
-        save_state(st)  # نسجل النية قبل الإرسال لنتعافى لو انقطع التشغيل
+        await save_state(client, st)  # نسجل النية قبل الإرسال لنتعافى لو انقطع التشغيل
         if not await forward(client, src, dst, fids):
             log(f"تخطي دفعة {fids[0]}-{fids[-1]} (غير قابلة للتحويل)")
             st.setdefault("skipped", []).append(fids)
-            return commit(st, ids[-1], st["last_dst_id"], 0)
+            return await commit(client, st, ids[-1], st["last_dst_id"], 0)
         sent = await read_dest(client, dst, st["last_dst_id"])
         errs = verify(fresh, sent)
         if not errs:
-            return commit(st, ids[-1], sent[-1].id, len(fresh))
+            return await commit(client, st, ids[-1], sent[-1].id, len(fresh))
         log(f"فشل التحقق (محاولة {attempt}):", *errs[:5], sep="\n  ")
         if sent:
             await client.delete_messages(dst, [m.id for m in sent])  # نمسح النسخة الخاطئة
@@ -190,23 +192,22 @@ async def recover(client, src, dst, st):
         srcs = [m for m in await client.get_messages(src, ids=ids) if m and not m.action]
         if not verify(srcs, sent):
             log(f"تعافي: الدفعة {ids[0]}-{ids[-1]} كانت وصلت سليمة")
-            return commit(st, ids[-1], sent[-1].id, len(sent))
+            return await commit(client, st, ids[-1], sent[-1].id, len(sent))
         log("تعافي: دفعة ناقصة/خاطئة في الوجهة، نمسحها ونعيدها")
         await client.delete_messages(dst, [m.id for m in sent])
     st["inflight"] = None
-    save_state(st)
+    await save_state(client, st)
 
 
 async def run(client):
-    check_volume()
     src = await client.get_entity(C.SOURCE)
     dst = await client.get_entity(C.DEST)
-    st = load_state()
+    st = await load_state(client)
     if st is None:
         top = await client.get_messages(dst, limit=1)
         st = {"last_src_id": 0, "last_dst_id": top[0].id if top else 0,
               "inflight": None, "copied": 0, "skipped": []}
-        save_state(st)
+        await save_state(client, st)
     if st["inflight"]:
         await recover(client, src, dst, st)
 
