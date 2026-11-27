@@ -5,6 +5,7 @@
 import asyncio, json, os, random, sys, time
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
+from telethon.tl.functions.messages import SendVoteRequest
 from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto, MessageMediaWebPage
 
 # ===== الإعدادات (المستودع لازم يكون Private) =====
@@ -23,6 +24,7 @@ class C:
     LONG_PAUSE_EVERY = (25, 40)            # كل كم دفعة نعمل استراحة طويلة (عشوائي)
     LONG_PAUSE = (180, 420)                # مدة الاستراحة الطويلة بالثواني
     VERIFY_RETRIES = 2                     # كم مرة نعيد دفعة فشل التحقق منها
+    QUIZ_MODE = "vote"                     # "vote": يجاوب الاختبار بحسابك ثم يحوّله | "skip": يتخطاه ويسجله
     STRICT_MEDIA_ID = True                 # مقارنة id الصورة/الملف بين الأصل والنسخة
 
 
@@ -148,6 +150,13 @@ async def forward(client, src, dst, ids):
         except errors.FloodWaitError as e:
             log(f"FloodWait: نوم {e.seconds + 5}s")
             await asyncio.sleep(e.seconds + 5)
+        except errors.QuizAnswerMissingError:
+            # تليجرام يمنع تحويل الاختبار (Quiz) بدون اسم المصدر قبل الإجابة عليه
+            if C.QUIZ_MODE != "vote":
+                log(f"اختبار (Quiz) في {ids} - تخطي حسب QUIZ_MODE")
+                return False
+            if not await vote_quizzes(client, src, ids):
+                raise
         except errors.RPCError as e:
             msg = e.message or ""
             if "FORWARDS_RESTRICTED" in msg:
@@ -155,6 +164,20 @@ async def forward(client, src, dst, ids):
             if msg in ("MESSAGE_IDS_EMPTY", "MESSAGE_ID_INVALID"):
                 return False
             raise
+
+
+async def vote_quizzes(client, src, ids):
+    """يجاوب (بالخيار الأول) أي Quiz في الرسائل حتى يسمح تليجرام بتحويله. True لو لقي واحد."""
+    found = False
+    for m in await client.get_messages(src, ids=ids):
+        if m and m.poll and m.poll.poll.quiz:
+            found = True
+            try:
+                await client(SendVoteRequest(peer=src, msg_id=m.id, options=[m.poll.poll.answers[0].option]))
+                log(f"تمت الإجابة على اختبار id={m.id} للسماح بتحويله")
+            except errors.RPCError as e:
+                log(f"تعذر التصويت على {m.id}: {e.message}")
+    return found
 
 
 def chunks(msgs):
@@ -217,16 +240,21 @@ async def copy_batch(client, src, dst, st, ids):
 
 
 async def recover(client, src, dst, st):
-    """لو انقطع التشغيل بعد التحويل وقبل الحفظ: نتحقق مما وصل فعلاً ولا نكرره."""
+    """لو انقطع التشغيل في نص دفعة: نتحقق مما وصل فعلاً، نكمل من بعده، ولا نمسح شيئاً لا نعرفه."""
     ids = st["inflight"]
     sent = await read_dest(client, dst, st["last_dst_id"])
     if sent:
         srcs = [m for m in await client.get_messages(src, ids=ids) if m and not m.action]
-        if not verify(srcs, sent):
-            log(f"تعافي: الدفعة {ids[0]}-{ids[-1]} كانت وصلت سليمة")
-            return await commit(client, st, ids[-1], sent[-1].id, len(sent))
-        log("تعافي: دفعة ناقصة/خاطئة في الوجهة، نمسحها ونعيدها")
-        await client.delete_messages(dst, [m.id for m in sent])
+        k = len(sent)
+        ok = k <= len(srcs) and not verify(srcs[:k], sent)
+        if ok and k < len(srcs):  # لا نقطع ألبوم في النص
+            a, b = srcs[k - 1], srcs[k]
+            ok = not (a.grouped_id is not None and a.grouped_id == b.grouped_id)
+        if ok:
+            log(f"تعافي: وصل {k} من {len(srcs)} من الدفعة سليمة، نكمل من بعدها")
+            return await commit(client, st, srcs[k - 1].id, sent[-1].id, k)
+        log(f"تحذير: {k} رسالة في الوجهة لا تطابق الدفعة المتوقعة (رسائل يدوية؟). لم يتم مسح أي شيء.")
+        st["last_dst_id"] = sent[-1].id
     st["inflight"] = None
     await save_state(client, st)
 
@@ -264,6 +292,7 @@ async def main():
     if not C.SESSION_STRING:
         sys.exit("SESSION_STRING فاضي في أعلى copy_channel.py. شغّل make_session.py محلياً أولاً.")
     async with TelegramClient(StringSession(C.SESSION_STRING), C.API_ID, C.API_HASH) as client:
+        last, same = None, 0
         for attempt in range(1, 21):  # أي انقطاع/خطأ مؤقت: نكمل من آخر نقطة محفوظة
             try:
                 return await run(client)
@@ -272,7 +301,12 @@ async def main():
             except (errors.AuthKeyError, errors.SessionRevokedError, errors.UnauthorizedError) as e:
                 sys.exit(f"الجلسة غير صالحة ({e}). أعد make_session.py.")
             except Exception as e:
-                log(f"خطأ ({type(e).__name__}: {e}) - إعادة محاولة {attempt}/20 بعد 60s")
+                key = f"{type(e).__name__}:{e}"
+                same = same + 1 if key == last else 1
+                last = key
+                if same >= 4:  # نفس الخطأ يتكرر = لن يُحل بالانتظار، نوقف بدل ما نحرق الرصيد
+                    sys.exit(f"توقف: نفس الخطأ تكرر {same} مرات: {key}")
+                log(f"خطأ ({key}) - إعادة محاولة {attempt}/20 بعد 60s")
                 await asyncio.sleep(60)
         sys.exit("فشلت المحاولات المتكررة.")
 
